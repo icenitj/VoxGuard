@@ -1,0 +1,121 @@
+import os
+import base64
+import joblib
+import numpy as np
+import requests
+import wave
+
+from fastapi import FastAPI, Header, HTTPException
+from pydantic import BaseModel
+from sklearn.linear_model import LogisticRegression
+
+API_KEY = "sk_test_123456789"
+MODEL_PATH = "voice_model.pkl"
+
+app = FastAPI()
+
+# ---------- SIMPLE FEATURE EXTRACTION (NO LIBROSA) ----------
+def extract_features(audio_bytes):
+    with open("temp.wav", "wb") as f:
+        f.write(audio_bytes)
+
+    try:
+        with wave.open("temp.wav", 'rb') as w:
+            frames = w.readframes(w.getnframes())
+            signal = np.frombuffer(frames, dtype=np.int16)
+    except:
+        signal = np.frombuffer(audio_bytes, dtype=np.uint8)
+
+    signal = signal.astype(np.float32)
+
+    mean = np.mean(signal)
+    std = np.std(signal)
+    energy = np.mean(signal ** 2)
+    zero_cross = np.mean(np.abs(np.diff(np.sign(signal))))
+
+    # SAFE entropy
+    abs_sig = np.abs(signal) + 1e-6
+    prob = abs_sig / np.sum(abs_sig)
+    entropy = -np.sum(prob * np.log(prob))
+
+    features = np.array([mean, std, energy, zero_cross, entropy])
+
+    # 🔥 Remove NaN / Inf
+    features = np.nan_to_num(features)
+
+    return features
+
+
+
+# ---------- TRAIN MODEL ----------
+def train_model():
+    X, y = [], []
+
+    for label, folder in enumerate(["human", "ai"]):
+        path = f"data/{folder}"
+        for file in os.listdir(path):
+            if file.endswith(".mp3") or file.endswith(".wav"):
+                with open(os.path.join(path, file), "rb") as f:
+                    feats = extract_features(f.read())
+                    X.append(feats)
+                    y.append(label)
+
+    model = LogisticRegression()
+    model.fit(X, y)
+    joblib.dump(model, MODEL_PATH)
+    print("✅ Model trained and saved")
+
+
+if not os.path.exists(MODEL_PATH):
+    train_model()
+
+model = joblib.load(MODEL_PATH)
+
+# ---------- REQUEST MODELS ----------
+class Base64Request(BaseModel):
+    audio_base64: str
+
+class URLRequest(BaseModel):
+    audio_url: str
+
+# ---------- BASE64 ENDPOINT ----------
+@app.post("/api/voice-detection")
+def detect_voice(req: Base64Request, x_api_key: str = Header(None)):
+    if x_api_key != API_KEY:
+        raise HTTPException(status_code=401, detail="Invalid API Key")
+
+    audio_bytes = base64.b64decode(req.audio_base64)
+    feats = extract_features(audio_bytes)
+
+    pred = model.predict([feats])[0]
+    conf = float(max(model.predict_proba([feats])[0]))
+
+    cls = "AI_GENERATED" if pred == 1 else "HUMAN"
+
+    return {
+        "status": "success",
+        "classification": cls,
+        "confidenceScore": conf,
+        "explanation": "Waveform randomness analysis"
+    }
+
+# ---------- URL ENDPOINT (easy testing) ----------
+@app.post("/api/voice-detection-url")
+def detect_voice_url(req: URLRequest, x_api_key: str = Header(None)):
+    if x_api_key != API_KEY:
+        raise HTTPException(status_code=401, detail="Invalid API Key")
+
+    r = requests.get(req.audio_url)
+    feats = extract_features(r.content)
+
+    pred = model.predict([feats])[0]
+    conf = float(max(model.predict_proba([feats])[0]))
+
+    cls = "AI_GENERATED" if pred == 1 else "HUMAN"
+
+    return {
+        "status": "success",
+        "classification": cls,
+        "confidenceScore": conf,
+        "explanation": "Waveform randomness analysis"
+    }
